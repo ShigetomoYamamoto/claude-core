@@ -189,9 +189,53 @@ class GitAddSecretBlockerTest(unittest.TestCase):
                 self.assert_blocked(c)
         self.assert_passed("bash -c 'git add a.py'")
 
-    # --- 閉じていないクォート(ヒアドキュメント中の don't 等)があっても、ほかの行は見る ---
+    def test_heredoc_given_to_a_shell_is_read_as_commands(self):
+        self.assert_blocked("bash <<'EOF'\nls\ngit add .env\nEOF")
+        self.assert_blocked("cat <<EOF | sh\ngit add .env\nEOF")
+
+    # --- コメント・引用符・ヒアドキュメントの中の記号に惑わされて、後ろのコマンドを見落とさない ---
+    def test_quotes_and_comments_do_not_hide_later_commands(self):
+        for before in ("# don't", "# it's \"half", "echo '#1'", 'echo "#2 it\'s"', "grep -c '#TODO' a.py", "echo a\\'b", "echo $'it\\'s'",
+                       "echo $((1<<2))", "echo ';' '>' '('", "echo `echo \"it's\"`", "cat <<'EOF' > n.md\ndon't \"stop\n# x\nEOF",
+                       "cat <<-E > n.md\n\tcan't\n\tE", "echo \"$(cat <<'EOF'\nfix \"x\" don't (a\nEOF\n)\""):
+            for after in ("", "\n# can't", "\ncat <<EOF > m.md\ncan't\nEOF"):
+                c = f"{before}\ngit add .env{after}"
+                with self.subTest(c):
+                    self.assert_blocked(c)
+                    self.assert_passed(c.replace(".env", "a.py"))
+        self.assert_blocked('echo "#1" && git add .env')
+        self.assert_blocked("grep -c '#TODO' a.py; git add -A")
+
+    # --- 読み切れない(引用符が閉じない)ときも、読める行は見る ---
     def test_blocks_when_whole_command_cannot_be_parsed(self):
-        self.assert_blocked("cat <<'EOF' > note.txt\nI don't know\nEOF\ngit add .env 2>&1")
+        self.assert_blocked("echo \"unclosed\ngit add .env 2>&1")
+
+    # --- 解決できない引数が混ざっても、残りで判定する ---
+    def test_unresolvable_argument_does_not_hide_broad_paths(self):
+        for c in ("git add . $UNSET_NAME", "git add -A $UNSET_NAME", "git add sub $UNSET_NAME", "git add . {a,b}.py", "git add :/ $UNSET_NAME"):
+            with self.subTest(c):
+                self.assert_blocked(c)
+        self.assert_passed("git add a.py $UNSET_NAME")
+
+    def test_expands_home_and_environment_variables(self):
+        env = {"HOME": self.tmp, "TARGET_REPO": self.repo}
+        for c in ("git -C ~/repo add .env", 'git -C "$HOME/repo" add .', "git add ~/repo/.env", 'cd "$TARGET_REPO" && git add .env',
+                  "git --git-dir=$HOME/repo/.git --work-tree=$HOME/repo add ~/repo/.env"):
+            with self.subTest(c):
+                self.assert_blocked(c, extra_env=env)
+        self.assert_passed("git -C ~/repo add a.py", extra_env=env)
+
+    # --- 判定先のリポジトリの設定にあるプログラムも、許可前に動かさない ---
+    def test_never_runs_filters_configured_in_the_repository(self):
+        marker = os.path.join(self.tmp, "ran")
+        for key, value in (("filter.x.clean", f"touch '{marker}'; cat"), ("filter.y.process", f"touch '{marker}'"), ("filter.y.required", "true")):
+            subprocess.run(["git", "config", key, value], cwd=self.repo, check=True)
+        self.write(".gitattributes", "*.py filter=x\n.env filter=y\n*.txt filter=y\n")
+        self.write("n.txt")
+        self.assert_passed("git add a.py")
+        self.assert_passed("git add n.txt")
+        self.assert_blocked("git add .env")
+        self.assertFalse(os.path.exists(marker), "許可前のプログラムを hook が実行してはいけない")
 
     # --- 判定不能は通す(ADR-006) ---
     def test_invalid_input_passes(self):

@@ -5,10 +5,13 @@
 照合する。これにより git -C / ディレクトリ指定 / -A / . もまとめてカバーする。
 
 dry-run が失敗すると何も分からず、止めるべきものまで通してしまう。失敗を減らすため、
-  - リダイレクト(2>&1 等)・パイプ・かっこ・コメントを除いてから git に渡す
+  - コマンドをシェルの構文(引用符・コメント・リダイレクト・ヒアドキュメント)で読んでから git に渡す
   - index の一時コピーに対して実行し、.git/index.lock と競合しないようにする
+  - 失敗したら、解決できない引数(未定義の変数など)を除いてもう一度実行する
 それでも調べられないときは、引数で名指しされた実在の秘匿ファイルだけを止める(ADR-006 追記)。
-この hook は許可の確認より先に動くので、実行するのは git だけ。コマンド中の -c 等の設定は渡さない。
+
+この hook は許可の確認より先に動く。実行するのは git だけとし、コマンド中の -c 等の設定は渡さず、
+リポジトリの設定にあるプログラム(clean フィルタ・fsmonitor・git hook)も動かさない。
 
 `cd X && git add` は、元の場所と X の両方で調べる。cd が効く範囲(サブシェル等)は追わないため、
 X が無害でも元の場所に未 ignore の秘匿ファイルがあれば止まる(止めすぎは承知)。
@@ -16,13 +19,13 @@ X が無害でも元の場所に未 ignore の秘匿ファイルがあれば止�
 既知の限界(多層防御の他層で補う):
   - git commit -a / -am(add を経ないステージ)は対象外
   - git stash 経由の退避、シンボリックリンクのリンク先は対象外
-  - $(...) や変数で動的生成されるファイル名、xargs 越しの git add は解決しない
+  - $(...)・コマンド内で代入した変数・ブレース展開で作られるファイル名は解決しない
+  - eval・xargs・他言語のスクリプト越しの git add は見えない
   - git -c core.excludesFile=... のように、設定を変えて ignore を外す形は見えない
-  - ヒアドキュメントの本文は命令と区別しない(行頭が git add .env なら止まりうる)
   - ファイル名が無害で内容が秘匿のケースは PostToolUse の secret-detection.py が担当
   - 検査不能な例外時は exit 0(開発を止めない方針。ADR-006)
 """
-import json, sys, re, subprocess, shlex, fnmatch, os
+import json, sys, re, subprocess, fnmatch, os
 
 SECRET_GLOBS = (
     '.env', '.env.*', '*.env',
@@ -38,13 +41,18 @@ SECRET_GLOBS = (
 # プレースホルダ/サンプル系は誤検知を避けるため明示的に許可する
 ALLOW_GLOBS = ('.env.example', '.env.sample', '.env.template', '*.example', '*.sample', '*.dist')
 
-_PUNCT = '();<>|&`\n'
 _SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
-# git の前に来てよい、実行ファイルではない語(予約語・組み込み)
-_PREFIXES = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'exec', 'command', 'builtin'}
 # 値を次の語に取る git のグローバルオプション。dry-run に渡すのは、場所を決める前半の 3 つだけ
 _GIT_PLACE_OPTS = ('-C', '--git-dir', '--work-tree')
 _GIT_VALUE_OPTS = _GIT_PLACE_OPTS + ('-c', '--namespace', '--config-env', '--super-prefix')
+_GIT_SAFE = ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'safe.bareRepository=explicit']
+
+_PLAIN = re.compile(r'''[^ \t\r\n\\'"`$#<>;&|()]+''')
+_DQ_PLAIN = re.compile(r'[^"\\`$]*')
+_ANSI_C = re.compile(r"\$'((?:\\.|[^'\\])*)'", re.S)
+_BACKTICK = re.compile(r'`((?:\\.|[^`\\])*)`', re.S)
+_REDIRECT = re.compile(r'&?[<>]+[&|]?')
+_HEREDOC = re.compile(r'''<<(-?)[ \t]*((?:\\.|'[^']*'|"[^"]*"|[^\s\\'"<>;&|()])+)''')
 
 
 def is_secret(path):
@@ -56,77 +64,190 @@ def is_secret(path):
     return any(fnmatch.fnmatch(base, g) for g in SECRET_GLOBS)
 
 
-def split_commands(text):
-    """シェルの区切りで分け、リダイレクトとコメントを除いた語のリストを返す(クォート不整合は ValueError)。"""
-    lex = shlex.shlex(text.replace('\\\n', ' '), posix=True, punctuation_chars=_PUNCT)
-    lex.whitespace, lex.whitespace_split, lex.commenters = ' \t\r', True, ''
-    out, cur, skip, comment = [], [], False, False
-    for t in lex:
-        if t and set(t) <= set(_PUNCT):
-            skip = False
-            if set(t) & set('<>') and not set(t) & set('();`\n'):
-                if cur and cur[-1].isdigit():
-                    cur.pop()                # 2>&1 の 2
-                skip = True                  # 次の語はリダイレクト先
-                continue
-            out.append(cur)
-            cur, comment = [], comment and '\n' not in t
-        elif skip:
-            skip = False
-        elif comment or t.startswith('#'):
-            comment = True
+def parse(s, i=0, nested=False):
+    """s[i:] をシェルの構文で読み、(コマンドごとの語のリスト, 終わりの位置) を返す。
+
+    コメントとリダイレクトは除く。nested は $( ) の中で、対応する ) まで読む。
+    引用符が閉じないなど、読み切れないときは ValueError。
+    """
+    cmds, words, word, skip, depth, heredocs, line = [], [], None, False, 0, [], 0
+
+    def end_word():
+        nonlocal word, skip
+        if word is not None:
+            if not skip:                     # skip 中の語はリダイレクト先
+                words.append(word)
+            word, skip = None, False
+
+    def end_command():
+        nonlocal words, skip
+        end_word()
+        if words:
+            cmds.append(words)
+        words, skip = [], False
+
+    while i < len(s):
+        c = s[i]
+        if c == '\\':
+            if s[i + 1:i + 2] != '\n':       # \ + 改行は行の継続
+                word = (word or '') + s[i + 1:i + 2]
+            i += 2
+        elif c == "'":
+            j = s.index("'", i + 1)
+            word, i = (word or '') + s[i + 1:j], j + 1
+        elif c == '"':
+            text, inner, i = parse_double_quote(s, i + 1)
+            word = (word or '') + text
+            cmds += inner
+        elif c == '`' or s.startswith('$(', i):
+            inner, j = parse_substitution(s, i)
+            word, i = (word or '') + s[i:j], j
+            cmds += inner
+        elif _ANSI_C.match(s, i):
+            m = _ANSI_C.match(s, i)
+            word, i = (word or '') + m[1], m.end()
+        elif c == '$' or (c == '#' and word is not None):
+            word, i = (word or '') + c, i + 1
+        elif c == '#':
+            j = s.find('\n', i)
+            i = len(s) if j < 0 else j
+        elif c in '<>' or s.startswith('&>', i):
+            if word is not None and word.isdigit():
+                word = None                  # 2>&1 の 2
+            end_word()
+            m = _HEREDOC.match(s, i)
+            if m:
+                heredocs.append(m)
+            else:
+                m, skip = _REDIRECT.match(s, i), True
+            i = m.end()
+        elif c == '\n':
+            end_command()
+            # ヒアドキュメントの本文は文章とみなして飛ばす。シェルに渡すもの(bash <<EOF)は命令として読む
+            to_shell = any(w.rsplit('/', 1)[-1] in _SHELLS for cmd in cmds[line:] for w in cmd)
+            i += 1
+            for h in heredocs:
+                delim = re.escape(re.sub(r'''[\\'"]''', '', h[2]))
+                m = re.compile('^' + ('\t*' if h[1] else '') + delim + '$', re.M).search(s, i)
+                if not m:                    # 終わりが無ければ飛ばさない($((1<<2)) など、読み違いの保険)
+                    break
+                if to_shell:
+                    cmds += all_commands(s[i:m.start()])
+                i = m.end()
+            heredocs, line = [], len(cmds)
+        elif c in ' \t\r':
+            end_word()
+            i += 1
+        elif c in ';&|()':
+            if nested and c == ')' and depth == 0:
+                end_command()
+                return cmds, i + 1
+            depth += (c == '(') - (c == ')')
+            end_command()
+            i += 1
         else:
-            cur.append(t)
-    return [c for c in out + [cur] if c]
+            m = _PLAIN.match(s, i)
+            word, i = (word or '') + m[0], m.end()
+    if nested:
+        raise ValueError('unclosed $(')
+    end_command()
+    return cmds, i
 
 
-def all_commands(cmd):
-    """cmd に含まれるコマンドを、語のリストにして返す。sh -c の中身も開く。"""
+def parse_double_quote(s, i):
+    """開きの " の次から閉じの " までを読み、(中身, 中の $( ) のコマンド, 終わりの位置) を返す。"""
+    text, cmds = '', []
+    while True:
+        m = _DQ_PLAIN.match(s, i)
+        text, i = text + m[0], m.end()
+        if i >= len(s):
+            raise ValueError('unclosed "')
+        if s[i] == '"':
+            return text, cmds, i + 1
+        if s[i] == '\\':
+            text += re.sub(r'^\\([$`"\\])$|^\\\n$', r'\1', s[i:i + 2])
+            i += 2
+        elif s[i] == '`' or s.startswith('$(', i):
+            inner, j = parse_substitution(s, i)
+            text, i = text + s[i:j], j
+            cmds += inner
+        else:
+            text, i = text + s[i], i + 1
+
+
+def parse_substitution(s, i):
+    """$( ) か ` ` の中を読み、(コマンド, 終わりの位置) を返す。"""
+    if s[i] == '$':
+        return parse(s, i + 2, nested=True)
+    m = _BACKTICK.match(s, i)
+    if not m:
+        raise ValueError('unclosed `')
+    return parse(re.sub(r'\\([`$\\])', r'\1', m[1]))[0], m.end()
+
+
+def all_commands(text):
+    """text に含まれるコマンドを、語のリストにして返す。sh -c の中身も開く。"""
     try:
-        out = split_commands(cmd)
-    except ValueError:
-        # クォートが閉じない(ヒアドキュメント中の don't 等)。区切り文字で切り、読める断片だけ見る
+        out = parse(text)[0]
+    except Exception:
+        # 読み切れない。区切り文字で切り、読める断片だけ見る(止めすぎる側に倒す)
         out = []
-        for seg in re.split(r'&&|\|\||;|\n', cmd):
+        for seg in re.split(r'&&|\|\||;|\n', text):
             try:
-                out += split_commands(seg)
-            except ValueError:
+                out += parse(seg)[0]
+            except Exception:
                 continue
     for words in list(out):
-        for i, w in enumerate(words[:-2]):
-            if w.rsplit('/', 1)[-1] in _SHELLS and re.fullmatch(r'-\w*c', words[i + 1]):
-                out += all_commands(words[i + 2])
+        for i, w in enumerate(words):
+            if w.rsplit('/', 1)[-1] in _SHELLS:
+                k = next((k for k in range(i + 1, len(words) - 1) if re.fullmatch(r'-\w*c', words[k])), None)
+                if k:
+                    out += all_commands(words[k + 1])
     return out
+
+
+def expand(word):
+    """~ と環境変数を展開する(未定義の変数はそのまま残る)。"""
+    return os.path.expanduser(os.path.expandvars(word))
 
 
 def git_add(words):
     """words が git add なら (場所を決めるグローバルオプション, add の引数) を返す。"""
     if words[0] in ('echo', 'printf'):
         return None
-    for i, w in enumerate(words):
+    for i, w in enumerate(words):            # env・X=1・then などの前置きは問わない
         if w.rsplit('/', 1)[-1] != 'git':
             continue
-        # 前置き(then・X=1・env 等)がコマンドとして成り立たないものは、文章とみなす
-        if i and not (words[0] in _PREFIXES or re.match(r'\w+=', words[0]) or shutil.which(words[0])):
-            return None
         place, j = [], i + 1
         while j < len(words) and words[j].startswith('-'):
             n = 2 if words[j] in _GIT_VALUE_OPTS else 1
             if words[j].split('=', 1)[0] in _GIT_PLACE_OPTS:
-                place += words[j:j + n]
+                place += map(expand, words[j:j + n])
             j += n
         if words[j:j + 1] in (['add'], ['stage']):
-            return place, words[j + 1:]
+            return place, [expand(a) for a in words[j + 1:]]
     return None
 
 
 def run_git(args, cwd, env=None):
-    return subprocess.run(['git', '-c', 'core.fsmonitor=false'] + args, cwd=cwd, env=env, capture_output=True,
-                          text=True, timeout=5, stdin=subprocess.DEVNULL)
+    return subprocess.run(_GIT_SAFE + args, cwd=cwd, env=env, capture_output=True, text=True, timeout=5,
+                          stdin=subprocess.DEVNULL)
+
+
+def existing(path, place, cwd):
+    """add の引数 path が指す、実在するファイルを返す。"""
+    for opt, value in zip(place, place[1:]):
+        if opt == '-C':
+            cwd = os.path.join(cwd, value)
+    path = os.path.join(cwd, path)
+    return [path] if os.path.lexists(path) else glob.glob(path)
 
 
 def staged_files(place, args, cwd):
     """git add を --dry-run で実行し、ステージ対象のファイル名を返す。調べられなければ None。"""
+    end = args.index('--') if '--' in args else len(args)
+    # 解決できない引数を除いたもの。- はオプション、: は git のパス指定(:/ など)なので残す
+    known = [a for k, a in enumerate(args) if k <= end and a.startswith(('-', ':')) or existing(a, place, cwd)]
     env = dict(os.environ)
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,23 +258,19 @@ def staged_files(place, args, cwd):
                 if os.path.exists(index):
                     # 更新時刻も写す。変わると、直前に編集されたファイルを git が見落としうる
                     shutil.copy2(index, env['GIT_INDEX_FILE'])
-            # 後ろにも付ける。git は後の指定を優先するので、引数の --no-dry-run で打ち消されない
-            end = args.index('--') if '--' in args else len(args)
-            r = run_git(place + ['add', '--dry-run'] + args[:end] + ['--dry-run'] + args[end:], cwd, env)
+            r = run_git(place + ['config', '--name-only', '--get-regexp', r'^filter\..*\.(clean|process)$'], cwd)
+            off = []                         # リポジトリの設定にある clean フィルタを動かさない
+            for name in {n.rsplit('.', 1)[0] for n in r.stdout.splitlines()}:
+                off += ['-c', f'{name}.clean=', '-c', f'{name}.process=', '-c', f'{name}.required=false']
+            for a in (args, known):
+                # 後ろにも付ける。git は後の指定を優先するので、引数の --no-dry-run で打ち消されない
+                end = a.index('--') if '--' in a else len(a)
+                r = run_git(off + place + ['add', '--dry-run'] + a[:end] + ['--dry-run'] + a[end:], cwd, env)
+                if r.returncode in (0, 1):   # 1 は「一部が .gitignore 対象」等。一覧は正しい
+                    return re.findall(r"^add '(.+)'$", r.stdout, re.M)
     except Exception:
-        return None
-    if r.returncode not in (0, 1):           # 1 は「一部が .gitignore 対象」等。一覧は正しい
-        return None
-    return re.findall(r"^add '(.+)'$", r.stdout, re.M)
-
-
-def named_files(place, args, cwd):
-    """add の引数で名指しされ、実在するファイルを返す。"""
-    for opt, value in zip(place, place[1:]):
-        if opt == '-C':
-            cwd = os.path.join(cwd, value)
-    paths = [a for k, a in enumerate(args) if '--' in args[:k] or not a.startswith(('-', ':'))]
-    return [f for p in paths for f in glob.glob(os.path.join(cwd, p))]
+        pass
+    return None
 
 
 try:
@@ -166,13 +283,15 @@ try:
     hits, dirs = set(), [os.getcwd()]
     for words in all_commands(cmd):
         if words[0] in ('cd', 'pushd') and len(words) > 1:
-            d = os.path.join(dirs[-1], os.path.expanduser(os.path.expandvars(words[-1])))
+            d = os.path.join(dirs[-1], expand(words[-1]))
             if os.path.isdir(d) and d not in dirs:
                 dirs.append(d)
         found = git_add(words)
         for d in dirs if found else ():
             files = staged_files(*found, d)
-            hits.update(filter(is_secret, named_files(*found, d) if files is None else files))
+            if files is None:
+                files = [f for a in found[1] if not a.startswith('-') for f in existing(a, found[0], d)]
+            hits.update(filter(is_secret, files))
 
     if hits:
         print('🔴 秘匿ファイルをステージしようとしました:', file=sys.stderr)
