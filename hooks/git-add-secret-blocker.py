@@ -134,7 +134,7 @@ def parse(s, i=0, nested=False):
                     break
                 if to_shell:
                     cmds += all_commands(s[i:m.start()])
-                elif not re.search(r'''[\\'"]''', h[2]):
+                if not re.search(r'''[\\'"]''', h[2]):
                     cmds += parse_double_quote(s[i:m.start()], 0, closed=False)[1]
                 i = m.end()
             heredocs, line = [], len(cmds)

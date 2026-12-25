@@ -197,6 +197,7 @@ class GitAddSecretBlockerTest(unittest.TestCase):
     def test_substitution_in_heredoc_body(self):
         self.assert_blocked("cat <<EOF\nit's \"x\n$(git add .env)\nEOF")
         self.assert_blocked("cat <<EOF\n`git add .env`\nEOF")
+        self.assert_blocked("bash <<EOF\necho '$(git add .env)'\nEOF")
         self.assert_passed("cat <<'EOF'\n$(git add .env)\nEOF")
         self.assert_passed("cat <<EOF\n\\$(git add .env)\ngit add .env\nEOF")
 
