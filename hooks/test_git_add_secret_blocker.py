@@ -193,6 +193,13 @@ class GitAddSecretBlockerTest(unittest.TestCase):
         self.assert_blocked("bash <<'EOF'\nls\ngit add .env\nEOF")
         self.assert_blocked("cat <<EOF | sh\ngit add .env\nEOF")
 
+    # 区切りの語を引用符で囲まないヒアドキュメントは、本文の $( ) が実行される
+    def test_substitution_in_heredoc_body(self):
+        self.assert_blocked("cat <<EOF\nit's \"x\n$(git add .env)\nEOF")
+        self.assert_blocked("cat <<EOF\n`git add .env`\nEOF")
+        self.assert_passed("cat <<'EOF'\n$(git add .env)\nEOF")
+        self.assert_passed("cat <<EOF\n\\$(git add .env)\ngit add .env\nEOF")
+
     # --- コメント・引用符・ヒアドキュメントの中の記号に惑わされて、後ろのコマンドを見落とさない ---
     def test_quotes_and_comments_do_not_hide_later_commands(self):
         for before in ("# don't", "# it's \"half", "echo '#1'", 'echo "#2 it\'s"', "grep -c '#TODO' a.py", "echo a\\'b", "echo $'it\\'s'",
@@ -212,7 +219,8 @@ class GitAddSecretBlockerTest(unittest.TestCase):
 
     # --- 解決できない引数が混ざっても、残りで判定する ---
     def test_unresolvable_argument_does_not_hide_broad_paths(self):
-        for c in ("git add . $UNSET_NAME", "git add -A $UNSET_NAME", "git add sub $UNSET_NAME", "git add . {a,b}.py", "git add :/ $UNSET_NAME"):
+        for c in ("git add . $UNSET_NAME", "git add -A $UNSET_NAME", "git add sub $UNSET_NAME", "git add . {a,b}.py", "git add :/ $UNSET_NAME",
+                  "git add -- :/ $UNSET_NAME", "git add -- . $UNSET_NAME"):
             with self.subTest(c):
                 self.assert_blocked(c)
         self.assert_passed("git add a.py $UNSET_NAME")
@@ -228,12 +236,14 @@ class GitAddSecretBlockerTest(unittest.TestCase):
     # --- 判定先のリポジトリの設定にあるプログラムも、許可前に動かさない ---
     def test_never_runs_filters_configured_in_the_repository(self):
         marker = os.path.join(self.tmp, "ran")
-        for key, value in (("filter.x.clean", f"touch '{marker}'; cat"), ("filter.y.process", f"touch '{marker}'"), ("filter.y.required", "true")):
+        for key, value in (("filter.x.clean", f"touch '{marker}'; cat"), ("filter.y.process", f"touch '{marker}'"), ("filter.y.required", "true"),
+                           ("filter.a=b.c.clean", f"touch '{marker}'; cat")):
             subprocess.run(["git", "config", key, value], cwd=self.repo, check=True)
-        self.write(".gitattributes", "*.py filter=x\n.env filter=y\n*.txt filter=y\n")
-        self.write("n.txt")
-        self.assert_passed("git add a.py")
-        self.assert_passed("git add n.txt")
+        self.write(".gitattributes", "*.py filter=x\n.env filter=y\n*.txt filter=y\n*.md filter=a=b.c\n")
+        for path in ("n.txt", "n.md"):
+            self.write(path)
+        for c in ("git add a.py", "git add n.txt", "git add n.md"):
+            self.assert_passed(c)
         self.assert_blocked("git add .env")
         self.assertFalse(os.path.exists(marker), "許可前のプログラムを hook が実行してはいけない")
 

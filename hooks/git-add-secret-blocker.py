@@ -123,7 +123,8 @@ def parse(s, i=0, nested=False):
             i = m.end()
         elif c == '\n':
             end_command()
-            # ヒアドキュメントの本文は文章とみなして飛ばす。シェルに渡すもの(bash <<EOF)は命令として読む
+            # ヒアドキュメントの本文は文章とみなし、展開される $( ) の中だけ見る(<<'EOF' は展開されない)。
+            # シェルに渡すもの(bash <<EOF)は命令として読む
             to_shell = any(w.rsplit('/', 1)[-1] in _SHELLS for cmd in cmds[line:] for w in cmd)
             i += 1
             for h in heredocs:
@@ -133,6 +134,8 @@ def parse(s, i=0, nested=False):
                     break
                 if to_shell:
                     cmds += all_commands(s[i:m.start()])
+                elif not re.search(r'''[\\'"]''', h[2]):
+                    cmds += parse_double_quote(s[i:m.start()], 0, closed=False)[1]
                 i = m.end()
             heredocs, line = [], len(cmds)
         elif c in ' \t\r':
@@ -154,15 +157,20 @@ def parse(s, i=0, nested=False):
     return cmds, i
 
 
-def parse_double_quote(s, i):
-    """開きの " の次から閉じの " までを読み、(中身, 中の $( ) のコマンド, 終わりの位置) を返す。"""
+def parse_double_quote(s, i, closed=True):
+    """開きの " の次から閉じの " までを読み、(中身, 中の $( ) のコマンド, 終わりの位置) を返す。
+
+    closed=False はヒアドキュメントの本文用。" をただの文字とみなし、最後まで読む。
+    """
     text, cmds = '', []
     while True:
         m = _DQ_PLAIN.match(s, i)
         text, i = text + m[0], m.end()
         if i >= len(s):
-            raise ValueError('unclosed "')
-        if s[i] == '"':
+            if closed:
+                raise ValueError('unclosed "')
+            return text, cmds, i
+        if s[i] == '"' and closed:
             return text, cmds, i + 1
         if s[i] == '\\':
             text += re.sub(r'^\\([$`"\\])$|^\\\n$', r'\1', s[i:i + 2])
@@ -247,7 +255,8 @@ def staged_files(place, args, cwd):
     """git add を --dry-run で実行し、ステージ対象のファイル名を返す。調べられなければ None。"""
     end = args.index('--') if '--' in args else len(args)
     # 解決できない引数を除いたもの。- はオプション、: は git のパス指定(:/ など)なので残す
-    known = [a for k, a in enumerate(args) if k <= end and a.startswith(('-', ':')) or existing(a, place, cwd)]
+    known = [a for k, a in enumerate(args)
+             if (k <= end and a.startswith('-')) or a.startswith(':') or existing(a, place, cwd)]
     env = dict(os.environ)
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,14 +267,20 @@ def staged_files(place, args, cwd):
                 if os.path.exists(index):
                     # 更新時刻も写す。変わると、直前に編集されたファイルを git が見落としうる
                     shutil.copy2(index, env['GIT_INDEX_FILE'])
-            r = run_git(place + ['config', '--name-only', '--get-regexp', r'^filter\..*\.(clean|process)$'], cwd)
-            off = []                         # リポジトリの設定にある clean フィルタを動かさない
-            for name in {n.rsplit('.', 1)[0] for n in r.stdout.splitlines()}:
-                off += ['-c', f'{name}.clean=', '-c', f'{name}.process=', '-c', f'{name}.required=false']
+            # リポジトリの設定にある clean フィルタを動かさない。名前に = がありうるので、-c でなく環境変数で上書きする
+            r = run_git(place + ['config', '-z', '--name-only', '--get-regexp', r'^filter\..*\.(clean|process)$'], cwd)
+            if r.returncode not in (0, 1):   # 1 は「該当なし」
+                return None
+            n = int(env.get('GIT_CONFIG_COUNT') or 0)
+            for name in {key.rsplit('.', 1)[0] for key in r.stdout.split('\0') if key}:
+                for key, value in (('clean', ''), ('process', ''), ('required', 'false')):
+                    env[f'GIT_CONFIG_KEY_{n}'], env[f'GIT_CONFIG_VALUE_{n}'] = f'{name}.{key}', value
+                    n += 1
+            env['GIT_CONFIG_COUNT'] = str(n)
             for a in (args, known):
                 # 後ろにも付ける。git は後の指定を優先するので、引数の --no-dry-run で打ち消されない
                 end = a.index('--') if '--' in a else len(a)
-                r = run_git(off + place + ['add', '--dry-run'] + a[:end] + ['--dry-run'] + a[end:], cwd, env)
+                r = run_git(place + ['add', '--dry-run'] + a[:end] + ['--dry-run'] + a[end:], cwd, env)
                 if r.returncode in (0, 1):   # 1 は「一部が .gitignore 対象」等。一覧は正しい
                     return re.findall(r"^add '(.+)'$", r.stdout, re.M)
     except Exception:
